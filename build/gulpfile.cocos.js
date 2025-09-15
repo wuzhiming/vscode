@@ -18,25 +18,48 @@ const root = path.dirname(__dirname);
 const buildRoot = path.dirname(root);
 
 /**
- * Cross-platform build task
- * Windows: gulp vscode-win32-x64-min
- * macOS: gulp vscode-darwin-x64-min and gulp vscode-darwin-arm64-min
+ * Common build logic for cross-platform builds
+ * @param {boolean} isMin - Whether to build minified version
  */
-const cocosCodeReleaseTask = task.define('cocos-code-release', async () => {
+async function buildForPlatform(isMin) {
 	const platform = process.platform;
+	const arch = process.arch;
 
 	if (platform === 'win32') {
 		console.log('Building for Windows x64...');
-		await runGulpTask('vscode-win32-x64-min');
+		const taskName = isMin ? 'vscode-win32-x64-min' : 'vscode-win32-x64';
+		await runGulpTask(taskName);
 	} else if (platform === 'darwin') {
-		// console.log('Building for macOS x64...');
-		// await runGulpTask('vscode-darwin-x64');
-
-		console.log('Building for macOS arm64...');
-		await runGulpTask('vscode-darwin-arm64');
+		if (arch === 'arm64') {
+			console.log('Building for macOS arm64 (Apple Silicon)...');
+			const taskName = isMin ? 'vscode-darwin-arm64-min' : 'vscode-darwin-arm64';
+			await runGulpTask(taskName);
+		} else {
+			console.log('Building for macOS x64 (Intel)...');
+			const taskName = isMin ? 'vscode-darwin-x64-min' : 'vscode-darwin-x64';
+			await runGulpTask(taskName);
+		}
 	} else {
 		throw new Error(`Unsupported platform: ${platform}`);
 	}
+}
+
+/**
+ * Cross-platform build task (minified version)
+ * Windows: gulp vscode-win32-x64-min
+ * macOS: gulp vscode-darwin-x64-min (Intel) or gulp vscode-darwin-arm64-min (Apple Silicon)
+ */
+const cocosCodeReleaseMinTask = task.define('cocos-code-release-min', async () => {
+	await buildForPlatform(true);
+});
+
+/**
+ * Cross-platform build task (non-minified version)
+ * Windows: gulp vscode-win32-x64
+ * macOS: gulp vscode-darwin-x64 (Intel) or gulp vscode-darwin-arm64 (Apple Silicon)
+ */
+const cocosCodeReleaseTask = task.define('cocos-code-release', async () => {
+	await buildForPlatform(false);
 });
 
 /**
@@ -77,6 +100,12 @@ const cocosCompressTask = task.define('cocos-compress', async () => {
  * Complete workflow task
  */
 const cocosCompleteTask = task.define('cocos-publish', task.series(
+	cocosCodeReleaseMinTask,
+	cocosSignTask,
+	cocosCompressTask
+));
+
+const cocosCompleteNonMinTask = task.define('cocos-publish-non-min', task.series(
 	cocosCodeReleaseTask,
 	cocosSignTask,
 	cocosCompressTask
@@ -135,7 +164,7 @@ async function signWindowsPackages() {
  * Sign macOS packages
  */
 async function signDarwinPackages() {
-	const codesign = require('electron-osx-sign');
+	const { sign } = require('@electron/osx-sign');
 	const { spawn } = require('@malept/cross-spawn-promise');
 	const architectures = ['x64', 'arm64'];
 
@@ -144,6 +173,25 @@ async function signDarwinPackages() {
 		const npmrc = fs.readFileSync(path.join(root, '.npmrc'), 'utf8');
 		const target = /^target="(.*)"$/m.exec(npmrc)[1];
 		return target;
+	}
+
+	// Helper function to get entitlements for different file types
+	function getEntitlementsForFile(filePath) {
+		const product = JSON.parse(fs.readFileSync(path.join(root, 'product.json'), 'utf8'));
+		const helperAppBaseName = product.nameShort;
+		const gpuHelperAppName = helperAppBaseName + ' Helper (GPU).app';
+		const rendererHelperAppName = helperAppBaseName + ' Helper (Renderer).app';
+		const pluginHelperAppName = helperAppBaseName + ' Helper (Plugin).app';
+		const baseDir = path.dirname(__dirname);
+
+		if (filePath.includes(gpuHelperAppName)) {
+			return path.join(baseDir, 'build', 'azure-pipelines', 'darwin', 'helper-gpu-entitlements.plist');
+		} else if (filePath.includes(rendererHelperAppName)) {
+			return path.join(baseDir, 'build', 'azure-pipelines', 'darwin', 'helper-renderer-entitlements.plist');
+		} else if (filePath.includes(pluginHelperAppName)) {
+			return path.join(baseDir, 'build', 'azure-pipelines', 'darwin', 'helper-plugin-entitlements.plist');
+		}
+		return path.join(baseDir, 'build', 'azure-pipelines', 'darwin', 'app-entitlements.plist');
 	}
 
 	for (const arch of architectures) {
@@ -159,65 +207,29 @@ async function signDarwinPackages() {
 
 		try {
 			const product = JSON.parse(fs.readFileSync(path.join(root, 'product.json'), 'utf8'));
-			const baseDir = path.dirname(__dirname);
 			const appRoot = destinationPath;
 			const appName = product.nameLong + '.app';
-			const appFrameworkPath = path.join(appRoot, appName, 'Contents', 'Frameworks');
-			const helperAppBaseName = product.nameShort;
-			const gpuHelperAppName = helperAppBaseName + ' Helper (GPU).app';
-			const rendererHelperAppName = helperAppBaseName + ' Helper (Renderer).app';
-			const pluginHelperAppName = helperAppBaseName + ' Helper (Plugin).app';
 			const infoPlistPath = path.resolve(appRoot, appName, 'Contents', 'Info.plist');
-
 			const identity = process.env['CODESIGN_IDENTITY'];
 
-			const defaultOpts = {
+			const appOpts = {
 				app: path.join(appRoot, appName),
 				platform: 'darwin',
-				entitlements: path.join(baseDir, 'build', 'azure-pipelines', 'darwin', 'app-entitlements.plist'),
-				'entitlements-inherit': path.join(baseDir, 'build', 'azure-pipelines', 'darwin', 'app-entitlements.plist'),
-				hardenedRuntime: true,
-				'pre-auto-entitlements': false,
-				'pre-embed-provisioning-profile': false,
+				optionsForFile: (filePath) => ({
+					entitlements: getEntitlementsForFile(filePath),
+					hardenedRuntime: true,
+				}),
+				preAutoEntitlements: false,
+				preEmbedProvisioningProfile: false,
 				version: getElectronVersion(),
 				identity,
-				'gatekeeper-assess': false
 			};
 
-			const appOpts = {
-				...defaultOpts,
-				ignore: (filePath) => {
-					return filePath.includes(gpuHelperAppName) ||
-						filePath.includes(rendererHelperAppName) ||
-						filePath.includes(pluginHelperAppName);
-				}
-			};
-
-			const gpuHelperOpts = {
-				...defaultOpts,
-				app: path.join(appFrameworkPath, gpuHelperAppName),
-				entitlements: path.join(baseDir, 'build', 'azure-pipelines', 'darwin', 'helper-gpu-entitlements.plist'),
-				'entitlements-inherit': path.join(baseDir, 'build', 'azure-pipelines', 'darwin', 'helper-gpu-entitlements.plist'),
-			};
-
-			const rendererHelperOpts = {
-				...defaultOpts,
-				app: path.join(appFrameworkPath, rendererHelperAppName),
-				entitlements: path.join(baseDir, 'build', 'azure-pipelines', 'darwin', 'helper-renderer-entitlements.plist'),
-				'entitlements-inherit': path.join(baseDir, 'build', 'azure-pipelines', 'darwin', 'helper-renderer-entitlements.plist'),
-			};
-
-			const pluginHelperOpts = {
-				...defaultOpts,
-				app: path.join(appFrameworkPath, pluginHelperAppName),
-				entitlements: path.join(baseDir, 'build', 'azure-pipelines', 'darwin', 'helper-plugin-entitlements.plist'),
-				'entitlements-inherit': path.join(baseDir, 'build', 'azure-pipelines', 'darwin', 'helper-plugin-entitlements.plist'),
-			};
-
-			// Only overwrite plist entries for x64 and arm64 builds
+			// Only overwrite plist entries for x64 and arm64 builds,
+			// universal will get its copy from the x64 build.
 			if (arch !== 'universal') {
 				await spawn('plutil', [
-					'-replace',
+					'-insert',
 					'NSAppleEventsUsageDescription',
 					'-string',
 					'An application in Visual Studio Code wants to use AppleScript.',
@@ -239,11 +251,7 @@ async function signDarwinPackages() {
 				]);
 			}
 
-			// Sign the helper apps and main app
-			await codesign.signAsync(gpuHelperOpts);
-			await codesign.signAsync(rendererHelperOpts);
-			await codesign.signAsync(pluginHelperOpts);
-			await codesign.signAsync(appOpts);
+			await sign(appOpts);
 
 			console.log(`macOS signing completed for ${arch}`);
 		} catch (error) {
@@ -337,15 +345,19 @@ function compressDirectory(directoryName) {
 }
 
 // Register tasks
+gulp.task(cocosCodeReleaseMinTask);
 gulp.task(cocosCodeReleaseTask);
 gulp.task(cocosSignTask);
 gulp.task(cocosCompressTask);
 gulp.task(cocosCompleteTask);
+gulp.task(cocosCompleteNonMinTask);
 
 // Export tasks for external use
 module.exports = {
+	cocosCodeReleaseMinTask,
 	cocosCodeReleaseTask,
 	cocosSignTask,
 	cocosCompressTask,
-	cocosCompleteTask
+	cocosCompleteTask,
+	cocosCompleteNonMinTask
 };
